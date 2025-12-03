@@ -61,7 +61,7 @@ const defaultConcurrency = parseInt(process.env.REQUEST_CONCURRENCY || '8', 10);
 // ============================================
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const model = genAI.getGenerativeModel({ 
-  model: "gemini-2.0-flash-exp",
+  model: "gemini-2.5-flash",
   generationConfig: {
     temperature: 0.15,
     topP: 0.8,
@@ -313,7 +313,44 @@ app.get("/users/:id", (req, res) => {
 function buildEnhancedPrompt(spec) {
   const methodsWithBody = ['POST', 'PUT', 'PATCH'];
   const hasBody = methodsWithBody.includes(spec.method);
-  return `Generate exactly 12 API test cases for this endpoint:\n\nAPI Details:\n- Method: ${spec.method}\n- Endpoint: ${spec.endpoint}\n- Expected Success Status: ${spec.expected_response?.status || 200}\n${hasBody ? `- Request Body Structure: ${JSON.stringify(spec.body || {})}` : '- No body (GET/DELETE request)'}\n\nRequirements:\n1. Generate exactly 12 test cases with IDs: TC_001 through TC_012\n\n2. Distribution:\n   - TC_001 to TC_003: category \"valid\" - Tests that should succeed with status ${spec.expected_response?.status || 200}\n   - TC_004 to TC_007: category \"invalid\" - Missing required fields, wrong data types, malformed data. Status 400\n   - TC_008 to TC_010: category \"boundary\" - Empty values, extremely long strings, edge cases. Status 400\n   - TC_011 to TC_012: category \"security\" - XSS attempts, SQL injection attempts. Status 400\n\n3. For each test case provide: id, category, description, request (method, endpoint, headers, optional body), expected_response (status, optional body_contains/body_not_contains).\n\nReturn ONLY the JSON array of 12 test case objects.`;
+  return `Generate exactly 12 API test cases for this endpoint:
+
+API Details:
+- Method: ${spec.method}
+- Endpoint: ${spec.endpoint}
+- Expected Success Status: ${spec.expected_response?.status || 200}
+${hasBody ? `- Request Body Structure: ${JSON.stringify(spec.body || {})}` : '- No body (GET/DELETE request)'}
+
+Requirements:
+1. Generate exactly 12 test cases with IDs: TC_001 through TC_012
+
+2. Distribution:
+   - TC_001 to TC_003: category "valid" - Tests that should succeed with status ${spec.expected_response?.status || 200}
+   - TC_004 to TC_007: category "invalid" - Missing required fields, wrong data types, malformed data. Status 400
+   - TC_008 to TC_010: category "boundary" - Empty values, extremely long strings, edge cases. Status 400
+   - TC_011 to TC_012: category "security" - XSS attempts, SQL injection attempts. Status 400
+
+3. For each test case provide: id, category, description, request (method, endpoint, headers, optional body), expected_response (status, optional body_contains/body_not_contains).
+
+CRITICAL: Return ONLY a valid JSON array starting with [ and ending with ]. Do not include any markdown formatting, explanations, or code blocks. Just the raw JSON array.
+
+Example format:
+[
+  {
+    "id": "TC_001",
+    "category": "valid",
+    "description": "Valid request with all required fields",
+    "request": {
+      "method": "${spec.method}",
+      "endpoint": "${spec.endpoint}",
+      "headers": {"Content-Type": "application/json"},
+      "body": ${hasBody ? JSON.stringify(spec.body || {}) : 'null'}
+    },
+    "expected_response": {
+      "status": ${spec.expected_response?.status || 200}
+    }
+  }
+]`;
 }
 
 // ============================================
@@ -321,16 +358,46 @@ function buildEnhancedPrompt(spec) {
 // ============================================
 function extractArrayFromText(text) {
   if (!text || typeof text !== 'string') return null;
+  
+  // Try multiple extraction strategies
+  
+  // Strategy 1: Remove Markdown code fences if present
+  const codeBlockMatch = text.match(/```(?:json)?([\s\S]*?)```/i);
+  if (codeBlockMatch) {
+    const cleanedText = codeBlockMatch[1].trim();
+    try {
+      const parsed = JSON.parse(cleanedText);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed?.testCases && Array.isArray(parsed.testCases)) return parsed.testCases;
+    } catch (e) {
+      // continue to next strategy
+    }
+  }
+  
+  // Strategy 2: Find first and last brackets
   const first = text.indexOf('[');
   const last = text.lastIndexOf(']');
-  if (first === -1 || last === -1 || last <= first) return null;
-  const candidate = text.substring(first, last + 1);
-  try {
-    const parsed = JSON.parse(candidate);
-    if (Array.isArray(parsed)) return parsed;
-  } catch (e) {
-    // fall through
+  if (first !== -1 && last !== -1 && last > first) {
+    const candidate = text.substring(first, last + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) {
+      // continue to next strategy
+    }
   }
+  
+  // Strategy 3: Look for {testCases: [...]} pattern
+  const testCasesMatch = text.match(/"?testCases"?\s*:\s*(\[[\s\S]*?\])/i);
+  if (testCasesMatch) {
+    try {
+      const parsed = JSON.parse(testCasesMatch[1]);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) {
+      // fall through
+    }
+  }
+  
   return null;
 }
 
@@ -350,15 +417,25 @@ async function generateWithRetry(prompt, maxRetries = 3) {
       const result = await model.generateContent(prompt);
       const responseText = result.response.text() || '';
       console.log(`📥 Received response (${responseText.length} chars)`);
+      
+      // Debug: log first 500 chars to see what we're getting
+      console.log(`📄 Response preview: ${responseText.substring(0, 500)}...`);
 
       // Try parse
       let testCases = null;
       try {
         const parsed = JSON.parse(responseText);
         testCases = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.testCases) ? parsed.testCases : null);
+        console.log(`✅ Direct JSON parse successful, found ${testCases?.length || 0} tests`);
       } catch (e) {
+        console.log(`⚠️ Direct JSON parse failed: ${e.message}, trying extraction...`);
         // fallback: try to extract array heuristically
         testCases = extractArrayFromText(responseText);
+        if (testCases) {
+          console.log(`✅ Extraction successful, found ${testCases.length} tests`);
+        } else {
+          console.log(`❌ Extraction failed`);
+        }
       }
 
       if (!Array.isArray(testCases) || testCases.length < 4) {
@@ -783,7 +860,7 @@ app.post("/debug-api", async (req, res) => {
 // HEALTH CHECK
 // ============================================
 app.get("/health", (req, res) => {
-  res.json({ status: "healthy", version: "2.2.0", gemini: { configured: !!process.env.GEMINI_API_KEY, model: "gemini-2.0-flash-exp", jsonMode: true }, features: { jsonMode: true, caching: true, concurrencyControl: true, sse: true }, timestamp: new Date().toISOString() });
+  res.json({ status: "healthy", version: "2.2.0", gemini: { configured: !!process.env.GEMINI_API_KEY, model: "gemini-2.5-flash", jsonMode: true }, features: { jsonMode: true, caching: true, concurrencyControl: true, sse: true }, timestamp: new Date().toISOString() });
 });
 
 // ============================================
